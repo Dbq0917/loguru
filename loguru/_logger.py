@@ -323,7 +323,11 @@ class Logger:
         enqueue : |bool|, optional
             Whether the messages to be logged should first pass through a multiprocessing-safe queue
             before reaching the sink. This is useful while logging to a file through multiple
-            processes. This also has the advantage of making logging calls non-blocking.
+            processes. This also has the advantage of making logging calls non-blocking. The queue
+            is bounded to avoid unbounded memory usage when the sink is slower than the producer.
+            If it is full, logging calls block until space becomes available. An integer or a dict
+            with a ``"maxsize"`` key can be provided instead of ``True`` to set the maximum number
+            of pending messages (the default is controlled by ``LOGURU_ENQUEUE_MAXSIZE``).
         context : |multiprocessing.Context| or |str|, optional
             A context object or name that will be used for all tasks involving internally the
             |multiprocessing| module, in particular when ``enqueue=True``. If ``None``, the default
@@ -331,7 +335,8 @@ class Logger:
         catch : |bool|, optional
             Whether errors occurring while sink handles logs messages should be automatically
             caught. If ``True``, an exception message is displayed on |sys.stderr| but the exception
-            is not propagated to the caller, preventing your app to crash.
+            is not propagated to the logging call. With ``enqueue=True``, write errors are still
+            reported by |complete|.
         **kwargs
             Additional parameters that are only valid to configure a coroutine or file sink (see
             below).
@@ -1152,6 +1157,11 @@ class Logger:
             An awaitable object which ensures all asynchronous logging calls are completed when
             awaited.
 
+        Raises
+        ------
+        Exception
+            If the background writer failed to write one or more messages since the previous call.
+
         Examples
         --------
         >>> async def sink(message):
@@ -1181,12 +1191,18 @@ class Logger:
         Message sent from the child
         """
         tasks = []
+        errors = []
 
         with self._core.lock:
             handlers = self._core.handlers.copy()
             for handler in handlers.values():
-                handler.complete_queue()
+                error = handler.complete_queue()
+                if error is not None:
+                    errors.append(error)
                 tasks.extend(handler.tasks_to_complete())
+
+        if errors:
+            raise errors[0]
 
         class AwaitableCompleter:
             def __await__(self):

@@ -6,6 +6,7 @@ import threading
 from contextlib import contextmanager
 from threading import Thread
 
+from . import _defaults
 from ._colorizer import Colorizer
 from ._locks_machinery import create_handler_lock
 
@@ -70,11 +71,16 @@ class Handler:
         self._lock = create_handler_lock()
         self._lock_acquired = threading.local()
         self._queue = None
+        self._queue_slots = None
+        self._queue_maxsize = None
         self._queue_lock = None
         self._confirmation_event = None
         self._confirmation_lock = None
         self._owner_process_pid = None
         self._thread = None
+        self._pending_errors = []
+        self._pending_error_count = 0
+        self._error_lock = threading.Lock()
 
         if self._is_formatter_dynamic:
             if self._colorize:
@@ -88,13 +94,19 @@ class Handler:
             else:
                 self._decolorized_format = self._formatter.strip()
 
+        self._enqueue, self._queue_maxsize = self._resolve_enqueue(enqueue)
+
         if self._enqueue:
             if self._multiprocessing_context is None:
                 self._queue = multiprocessing.SimpleQueue()
+                self._queue_slots = multiprocessing.BoundedSemaphore(self._queue_maxsize)
                 self._confirmation_event = multiprocessing.Event()
                 self._confirmation_lock = multiprocessing.Lock()
             else:
                 self._queue = self._multiprocessing_context.SimpleQueue()
+                self._queue_slots = self._multiprocessing_context.BoundedSemaphore(
+                    self._queue_maxsize
+                )
                 self._confirmation_event = self._multiprocessing_context.Event()
                 self._confirmation_lock = self._multiprocessing_context.Lock()
             self._queue_lock = create_handler_lock()
@@ -106,6 +118,46 @@ class Handler:
 
     def __repr__(self):
         return "(id=%d, level=%d, sink=%s)" % (self._id, self._levelno, self._name)
+
+    @staticmethod
+    def _resolve_enqueue(enqueue):
+        if not enqueue:
+            return False, None
+
+        if isinstance(enqueue, bool):
+            maxsize = _defaults.LOGURU_ENQUEUE_MAXSIZE
+        elif isinstance(enqueue, int):
+            maxsize = enqueue
+        elif isinstance(enqueue, dict):
+            maxsize = enqueue.get("maxsize", enqueue.get("size", enqueue.get("queue_size")))
+            if maxsize is None:
+                maxsize = _defaults.LOGURU_ENQUEUE_MAXSIZE
+            overflow = enqueue.get("overflow", "block")
+            if overflow != "block":
+                raise ValueError(
+                    "Invalid enqueue overflow policy, only 'block' is supported, "
+                    "not: '%s'" % overflow
+                )
+            unknown = set(enqueue) - {"maxsize", "size", "queue_size", "overflow"}
+            if unknown:
+                raise TypeError(
+                    "Invalid enqueue option, unexpected key: '%s'" % next(iter(unknown))
+                )
+        else:
+            maxsize = _defaults.LOGURU_ENQUEUE_MAXSIZE
+
+        if not isinstance(maxsize, int) or isinstance(maxsize, bool):
+            raise TypeError(
+                "Invalid enqueue max size, it should be an integer, "
+                "not: '%s'" % type(maxsize).__name__
+            )
+
+        if maxsize <= 0:
+            raise ValueError(
+                "Invalid enqueue max size, it should be a positive integer, not: '%d'" % maxsize
+            )
+
+        return True, maxsize
 
     @contextmanager
     def _protected_lock(self):
@@ -201,7 +253,12 @@ class Handler:
                 if self._stopped:
                     return
                 if self._enqueue:
-                    self._queue.put(str_record)
+                    self._queue_slots.acquire()
+                    try:
+                        self._queue.put(str_record)
+                    except Exception:
+                        self._queue_slots.release()
+                        raise
                 else:
                     self._sink.write(str_record)
         except Exception:
@@ -229,12 +286,20 @@ class Handler:
 
     def complete_queue(self):
         if not self._enqueue:
-            return
+            return None
 
         with self._confirmation_lock:
             self._queue.put(True)
             self._confirmation_event.wait()
             self._confirmation_event.clear()
+
+        if self._owner_process_pid != os.getpid():
+            return None
+
+        with self._error_lock:
+            if not self._pending_errors:
+                return None
+            return self._pending_errors.pop(0)
 
     def tasks_to_complete(self):
         if self._enqueue and self._owner_process_pid != os.getpid():
@@ -333,16 +398,29 @@ class Handler:
                 self._confirmation_event.set()
                 continue
 
-            with lock:
-                try:
+            try:
+                with lock:
                     self._sink.write(message)
-                except Exception:
-                    self._error_interceptor.print(message.record)
+            except Exception as error:
+                self._error_interceptor.print(message.record)
+                error.__traceback__ = None
+                self._record_error(error)
+            finally:
+                self._queue_slots.release()
+
+    def _record_error(self, error):
+        with self._error_lock:
+            self._pending_error_count += 1
+            if len(self._pending_errors) < 100:
+                self._pending_errors.append(error)
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_lock"] = None
         state["_lock_acquired"] = None
+        state["_error_lock"] = None
+        state["_pending_errors"] = []
+        state["_pending_error_count"] = 0
         state["_memoize_dynamic_format"] = None
         if self._enqueue:
             state["_sink"] = None
@@ -354,6 +432,7 @@ class Handler:
         self.__dict__.update(state)
         self._lock = create_handler_lock()
         self._lock_acquired = threading.local()
+        self._error_lock = threading.Lock()
         if self._enqueue:
             self._queue_lock = create_handler_lock()
         if self._is_formatter_dynamic:

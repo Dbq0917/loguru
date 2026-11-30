@@ -129,6 +129,7 @@ PatcherFunction = Callable[[Record], None]
 RotationFunction = Callable[[Message, TextIO], bool]
 RetentionFunction = Callable[[List[str]], None]
 CompressionFunction = Callable[[str], None]
+EnqueueOption = Union[bool, int, Dict[str, Union[int, str]]]
 
 StandardOpener = Callable[[str, int], int]
 
@@ -141,7 +142,7 @@ class BasicHandlerConfig(TypedDict, total=False):
     serialize: bool
     backtrace: bool
     diagnose: bool
-    enqueue: bool
+    enqueue: EnqueueOption
     catch: bool
 
 class FileHandlerConfig(TypedDict, total=False):
@@ -153,7 +154,7 @@ class FileHandlerConfig(TypedDict, total=False):
     serialize: bool
     backtrace: bool
     diagnose: bool
-    enqueue: bool
+    enqueue: EnqueueOption
     catch: bool
     rotation: Optional[
         Union[
@@ -186,7 +187,7 @@ class AsyncHandlerConfig(TypedDict, total=False):
     serialize: bool
     backtrace: bool
     diagnose: bool
-    enqueue: bool
+    enqueue: EnqueueOption
     catch: bool
     context: Optional[Union[str, BaseContext]]
     loop: Optional[AbstractEventLoop]
@@ -214,7 +215,7 @@ class Logger:
         serialize: bool = ...,
         backtrace: bool = ...,
         diagnose: bool = ...,
-        enqueue: bool = ...,
+        enqueue: EnqueueOption = ...,
         context: Optional[Union[str, BaseContext]] = ...,
         catch: bool = ...
     ) -> int: ...
@@ -230,7 +231,7 @@ class Logger:
         serialize: bool = ...,
         backtrace: bool = ...,
         diagnose: bool = ...,
-        enqueue: bool = ...,
+        enqueue: EnqueueOption = ...,
         catch: bool = ...,
         context: Optional[Union[str, BaseContext]] = ...,
         loop: Optional[AbstractEventLoop] = ...
@@ -247,7 +248,7 @@ class Logger:
         serialize: bool = ...,
         backtrace: bool = ...,
         diagnose: bool = ...,
-        enqueue: bool = ...,
+        enqueue: EnqueueOption = ...,
         context: Optional[Union[str, BaseContext]] = ...,
         catch: bool = ...,
         rotation: Optional[

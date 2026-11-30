@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import time
 
@@ -68,6 +69,32 @@ def test_remove_enqueue_filesink(tmp_path):
     logger.debug("1")
     logger.remove(i)
     assert file.read_text() == "1\n"
+
+
+def test_remove_enqueue_drains_pending_messages(writer):
+    i = logger.add(writer, format="{message}", enqueue=True)
+
+    for index in range(1000):
+        logger.debug("Message {}", index)
+
+    logger.remove(i)
+
+    assert writer.read() == "".join("Message %d\n" % index for index in range(1000))
+
+
+def test_process_exit_drains_enqueued_messages(tmp_path):
+    file = tmp_path / "test.log"
+    code = (
+        "from loguru import logger\n"
+        "logger.remove()\n"
+        "logger.add(%r, format='{message}', enqueue=True)\n"
+        "for index in range(1000):\n"
+        "    logger.info('Message {}', index)\n"
+    ) % str(file)
+
+    subprocess.check_call([sys.executable, "-c", code])
+
+    assert file.read_text() == "".join("Message %d\n" % index for index in range(1000))
 
 
 def test_exception_in_stop_during_remove_one(capsys):

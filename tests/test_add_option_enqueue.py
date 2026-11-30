@@ -1,6 +1,7 @@
 import pickle
 import re
 import sys
+import threading
 import time
 
 import pytest
@@ -198,8 +199,9 @@ def test_not_caught_exception_sink_write_then_complete(capsys):
 
     with default_threading_excepthook():
         logger.bind(fail=True).info("Bye bye...")
+        with pytest.raises(RuntimeError, match=r"You asked me to fail..."):
+            logger.complete()
         logger.complete()
-        logger.complete()  # Called twice to ensure it's re-usable.
         logger.remove()
 
     out, err = capsys.readouterr()
@@ -209,6 +211,37 @@ def test_not_caught_exception_sink_write_then_complete(capsys):
     assert re.match(r"Record was: \{.*Bye bye.*\}", lines[1])
     assert "RuntimeError: You asked me to fail..." in err
     assert lines[-1] == "--- End of logging error ---"
+
+
+def test_complete_raises_sink_write_error_with_catch(capsys):
+    logger.add(NotWritable(), enqueue=True, catch=True, format="{message}")
+
+    logger.bind(fail=True).info("Bye bye...")
+
+    with pytest.raises(RuntimeError, match=r"You asked me to fail..."):
+        logger.complete()
+
+    logger.complete()
+    logger.remove()
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "RuntimeError: You asked me to fail..." in err
+
+
+def test_complete_raises_each_pending_sink_error(capsys):
+    logger.add(NotWritable(), enqueue=True, catch=True, format="{message}")
+
+    logger.bind(fail=True).info("First")
+    logger.bind(fail=True).info("Second")
+
+    with pytest.raises(RuntimeError, match=r"You asked me to fail..."):
+        logger.complete()
+    with pytest.raises(RuntimeError, match=r"You asked me to fail..."):
+        logger.complete()
+
+    logger.complete()
+    logger.remove()
 
 
 def test_not_caught_exception_queue_get_then_complete(writer, capsys):
@@ -246,6 +279,41 @@ def test_wait_for_all_messages_enqueued(capsys):
 
     assert out == ""
     assert err == "".join("%d\n" % i for i in range(10))
+
+
+def test_enqueue_maxsize_blocks_when_full(writer):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def sink(message):
+        entered.set()
+        release.wait()
+        writer(message)
+
+    logger.add(sink, enqueue=2, format="{message}")
+
+    logger.info("1")
+    entered.wait()
+    logger.info("2")
+
+    completed = threading.Event()
+
+    def producer():
+        logger.info("3")
+        completed.set()
+
+    thread = threading.Thread(target=producer)
+    thread.start()
+    time.sleep(0.1)
+
+    assert not completed.is_set()
+
+    release.set()
+    thread.join(5)
+    logger.complete()
+
+    assert completed.is_set()
+    assert writer.read() == "1\n2\n3\n"
 
 
 @pytest.mark.parametrize("exception_value", [NotPicklable(), NotPicklableTypeError()])
