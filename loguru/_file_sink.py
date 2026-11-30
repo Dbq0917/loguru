@@ -5,12 +5,36 @@ import numbers
 import os
 import shutil
 import string
+import threading
 from functools import partial
 from stat import ST_DEV, ST_INO
 
 from . import _string_parsers as string_parsers
 from ._ctime_functions import get_ctime, set_ctime
 from ._datetime import aware_now
+from ._locks_machinery import create_handler_lock
+
+# Time-based rotation is enforced by a dedicated background thread, independently of incoming log
+# records. This interval only bounds the wait while the rotation boundary is unknown (for example
+# before the first file exists with "delay=True"); afterwards the thread sleeps until the exact
+# rotation time, so there is no busy waiting on the write hot path.
+_ROTATION_POLL_INTERVAL = 0.1
+
+
+class _ScheduledMessage(str):
+    """Minimal stand-in for a logged message used to trigger a time-based rotation.
+
+    The rotation functions only rely on the recorded time of a message. The background
+    thread synthesizes such a message from the current time so that the very same
+    rotation logic can be reused without any log record being written.
+    """
+
+    __slots__ = ("record",)
+
+    def __new__(cls, record_time):
+        self = super().__new__(cls, "")
+        self.record = {"time": record_time}
+        return self
 
 
 def generate_rename_path(root, ext, creation_time):
@@ -142,6 +166,10 @@ class Rotation:
             self._day_target = day_target
             self._limit = None
 
+        def next_limit(self):
+            """Return the currently scheduled rotation time, or ``None`` if not initialized."""
+            return self._limit
+
         def __call__(self, message, file):
             record_time = message.record["time"]
 
@@ -193,6 +221,15 @@ class Rotation:
         def __init__(self, rotations) -> None:
             self._rotations = rotations
 
+        def next_limit(self):
+            limits = []
+            for rotation in self._rotations:
+                if hasattr(rotation, "next_limit"):
+                    limit = rotation.next_limit()
+                    if limit is not None:
+                        limits.append(limit)
+            return min(limits) if limits else None
+
         def __call__(self, message, file) -> bool:
             # Don't early exit: all conditions must be evaluated as they have desired side-effects.
             should_rotate = False
@@ -235,12 +272,29 @@ class FileSink:
         self._file_dev = -1
         self._file_ino = -1
 
+        # Re-entrant lock serializing the background rotation thread against the writes performed
+        # on behalf of the handler. It is acquired inside the sink itself: the write hot path does
+        # not introduce any additional lock at the handler level, nor any extra system call.
+        self._lock = create_handler_lock()
+        self._stop_event = threading.Event()
+        self._rotation_thread = None
+
         if not delay:
             path = self._create_path()
             self._create_dirs(path)
             self._create_file(path)
 
+        if self._has_time_rotation(self._rotation_function):
+            self._rotation_thread = threading.Thread(
+                target=self._run_time_rotation, name="loguru-rotation", daemon=True
+            )
+            self._rotation_thread.start()
+
     def write(self, message):
+        with self._lock:
+            self._write(message)
+
+    def _write(self, message):
         if self._pending_rotation is not None:
             self._terminate_file(is_rotating=True)
             self._file.write(message)
@@ -260,6 +314,18 @@ class FileSink:
         self._file.write(message)
 
     def stop(self):
+        # Signal the rotation thread and wait for it outside the lock: the thread may need to
+        # acquire the lock to finish an in-progress rotation, and joining while holding it would
+        # deadlock. Once the event is set, the thread never blocks on the lock for long.
+        if self._rotation_thread is not None:
+            self._stop_event.set()
+            self._rotation_thread.join()
+            self._rotation_thread = None
+
+        with self._lock:
+            self._terminate_sink()
+
+    def _terminate_sink(self):
         if self._watch:
             self._reopen_if_needed()
 
@@ -267,6 +333,86 @@ class FileSink:
 
     def tasks_to_complete(self):
         return []
+
+    def _run_time_rotation(self):
+        rotation_function = self._rotation_function
+
+        while not self._stop_event.is_set():
+            next_limit = (
+                rotation_function.next_limit() if hasattr(rotation_function, "next_limit") else None
+            )
+
+            if next_limit is None:
+                # The rotation boundary is computed from the file creation time, which is only
+                # known once a file exists. Until then (for example with "delay=True"), poll
+                # regularly so rotation becomes active as soon as the first file is created.
+                if self._stop_event.wait(_ROTATION_POLL_INTERVAL):
+                    return
+                continue
+
+            record_time = aware_now()
+            compare_time = (
+                record_time.replace(tzinfo=None) if next_limit.tzinfo is None else record_time
+            )
+            wait_seconds = (next_limit - compare_time).total_seconds()
+
+            if wait_seconds > 0:
+                if self._stop_event.wait(wait_seconds):
+                    return
+                continue
+
+            self._rotate_on_time(record_time)
+
+    def _rotate_on_time(self, record_time):
+        with self._lock:
+            if self._stop_event.is_set() or self._file is None:
+                return
+
+            message = _ScheduledMessage(record_time)
+
+            if self._watch:
+                self._reopen_if_needed()
+
+            if self._rotation_function(message, self._file):
+                self._terminate_file(is_rotating=True)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Locks, synchronization primitives and the live file descriptor cannot be pickled. The
+        # rotation thread is restarted from scratch on deserialization instead.
+        state["_lock"] = None
+        state["_stop_event"] = None
+        state["_rotation_thread"] = None
+        state["_file"] = None
+        state["_file_path"] = None
+        state["_file_dev"] = -1
+        state["_file_ino"] = -1
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = create_handler_lock()
+        self._stop_event = threading.Event()
+        self._rotation_thread = None
+
+        if self._has_time_rotation(self._rotation_function):
+            self._rotation_thread = threading.Thread(
+                target=self._run_time_rotation, name="loguru-rotation", daemon=True
+            )
+            self._rotation_thread.start()
+
+    @staticmethod
+    def _has_time_rotation(rotation_function):
+        if rotation_function is None:
+            return False
+        if isinstance(rotation_function, Rotation.RotationTime):
+            return True
+        if isinstance(rotation_function, Rotation.RotationGroup):
+            return any(
+                isinstance(rotation, Rotation.RotationTime)
+                for rotation in rotation_function._rotations
+            )
+        return False
 
     def _create_path(self):
         path = self._path.format_map({"time": FileDateFormatter()})

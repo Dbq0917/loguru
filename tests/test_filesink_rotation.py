@@ -1540,3 +1540,93 @@ def test_out_of_range_rotation_duration(rotation):
         ValueError, match=r"^Duration out of range while parsing duration: '[^']+'$"
     ):
         logger.add("test.log", rotation=rotation)
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_time_rotation_occurs_without_any_log(tmp_path_local):
+    filepath = tmp_path_local / "test.log"
+    index = logger.add(filepath, format="{message}", rotation="1 s")
+    logger.info("seed")
+
+    # No log record is emitted across the rotation boundary, yet the file must still be rotated.
+    assert _wait_until(lambda: len(list(tmp_path_local.iterdir())) == 2)
+    rotated = [p for p in tmp_path_local.iterdir() if p.name != "test.log"]
+    assert len(rotated) == 1
+    assert rotated[0].read_text() == "seed\n"
+    assert filepath.read_text() == ""
+
+    logger.remove(index)
+
+
+def test_retention_applied_immediately_after_idle_rotation(tmp_path_local):
+    filepath = tmp_path_local / "test.log"
+    index = logger.add(filepath, format="{message}", rotation="1 s", retention=1)
+    logger.info("first")
+
+    assert _wait_until(lambda: len(list(tmp_path_local.iterdir())) == 2)
+
+    # The second idle rotation must trigger retention right away: only one rotated file survives.
+    def one_rotated_file():
+        rotated = [p for p in tmp_path_local.iterdir() if p.name != "test.log"]
+        return len(rotated) == 1 and rotated[0].read_text() == ""
+
+    assert _wait_until(one_rotated_file)
+    assert filepath.exists()
+
+    logger.remove(index)
+
+
+def test_retention_zero_removes_rotated_file_on_idle_rotation(tmp_path_local):
+    filepath = tmp_path_local / "test.log"
+    index = logger.add(filepath, format="{message}", rotation="1 s", retention=0)
+    logger.info("seed")
+
+    # Retention only removes rotated files; the active file is left untouched.
+    assert _wait_until(lambda: [p.name for p in tmp_path_local.iterdir()] == ["test.log"])
+    assert filepath.read_text() == "seed\n"
+
+    logger.remove(index)
+
+
+@pytest.mark.parametrize("delay", [False, True])
+def test_background_rotation_thread_lifecycle(tmp_path_local, delay):
+    from loguru._file_sink import FileSink
+
+    filepath = tmp_path_local / "sized.log"
+
+    size_sink = FileSink(str(filepath), rotation=1024, delay=delay)
+    assert size_sink._rotation_thread is None
+    size_sink.stop()
+
+    time_sink = FileSink(str(tmp_path_local / "timed.log"), rotation="1 s", delay=delay)
+    rotation_thread = time_sink._rotation_thread
+    assert rotation_thread is not None
+    assert time_sink._rotation_thread.daemon is True
+    time_sink.stop()
+    assert time_sink._rotation_thread is None
+    assert not rotation_thread.is_alive()
+
+
+def test_idle_rotation_preserves_buffered_records(tmp_path_local):
+    filepath = tmp_path_local / "test.log"
+    index = logger.add(filepath, format="{message}", rotation="1 s")
+
+    for number in range(100):
+        logger.info("line-{}", number)
+
+    assert _wait_until(lambda: len(list(tmp_path_local.iterdir())) == 2)
+    logger.remove(index)
+
+    persisted = []
+    for path in sorted(tmp_path_local.iterdir()):
+        persisted.extend(path.read_text().splitlines())
+
+    assert persisted == ["line-{}".format(number) for number in range(100)]

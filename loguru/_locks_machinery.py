@@ -5,10 +5,10 @@ import weakref
 if not hasattr(os, "register_at_fork"):
 
     def create_logger_lock():
-        return threading.Lock()
+        return threading.RLock()
 
     def create_handler_lock():
-        return threading.Lock()
+        return threading.RLock()
 
 else:
     # While forking, we need to sanitize all locks to make sure the child process doesn't run into
@@ -40,11 +40,11 @@ else:
     )
 
     def create_logger_lock():
-        lock = threading.Lock()
+        lock = threading.RLock()
         logger_locks.add(lock)
         return lock
 
     def create_handler_lock():
-        lock = threading.Lock()
+        lock = threading.RLock()
         handler_locks.add(lock)
         return lock
