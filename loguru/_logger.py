@@ -102,26 +102,23 @@ import functools
 import logging
 import re
 import sys
-import threading
 import warnings
-from collections import namedtuple
 from inspect import isclass, iscoroutinefunction, isgeneratorfunction
-from multiprocessing import current_process, get_context
+from multiprocessing import get_context
 from multiprocessing.context import BaseContext
-from os.path import basename, splitext
-from threading import current_thread
 
 from . import _asyncio_loop, _colorama, _defaults, _filters
 from ._better_exceptions import ExceptionFormatter
-from ._colorizer import Colorizer, raise_formatting_error
-from ._contextvars import ContextVar
-from ._datetime import aware_now
+from ._colorizer import Colorizer
+from ._core import Core as Core
+from ._core import Level
+from ._dispatcher import DispatcherMixin, context
+from ._dispatcher import _split_filename as _split_filename
+from ._dispatcher import start_time as start_time
 from ._error_interceptor import ErrorInterceptor
 from ._file_sink import FileSink
-from ._get_frame import get_frame
+from ._get_frame import get_frame  # noqa: F401  (patch seam used by the test suite)
 from ._handler import Handler
-from ._locks_machinery import create_logger_lock
-from ._recattrs import RecordException, RecordFile, RecordLevel, RecordProcess, RecordThread
 from ._simple_sinks import AsyncSink, CallableSink, StandardSink, StreamSink
 
 if sys.version_info >= (3, 6):
@@ -136,117 +133,7 @@ else:
         return False
 
 
-if sys.version_info >= (3, 14):
-    from string import templatelib
-
-    def is_template(obj):
-        return isinstance(obj, templatelib.Template)
-
-else:
-
-    def is_template(obj):
-        return False
-
-
-Level = namedtuple("Level", ["name", "no", "color", "icon"])  # noqa: PYI024
-
-start_time = aware_now()
-
-context = ContextVar("loguru_context", default={})
-
-
-class Core:
-    def __init__(self):
-        levels = [
-            Level(
-                "TRACE",
-                _defaults.LOGURU_TRACE_NO,
-                _defaults.LOGURU_TRACE_COLOR,
-                _defaults.LOGURU_TRACE_ICON,
-            ),
-            Level(
-                "DEBUG",
-                _defaults.LOGURU_DEBUG_NO,
-                _defaults.LOGURU_DEBUG_COLOR,
-                _defaults.LOGURU_DEBUG_ICON,
-            ),
-            Level(
-                "INFO",
-                _defaults.LOGURU_INFO_NO,
-                _defaults.LOGURU_INFO_COLOR,
-                _defaults.LOGURU_INFO_ICON,
-            ),
-            Level(
-                "SUCCESS",
-                _defaults.LOGURU_SUCCESS_NO,
-                _defaults.LOGURU_SUCCESS_COLOR,
-                _defaults.LOGURU_SUCCESS_ICON,
-            ),
-            Level(
-                "WARNING",
-                _defaults.LOGURU_WARNING_NO,
-                _defaults.LOGURU_WARNING_COLOR,
-                _defaults.LOGURU_WARNING_ICON,
-            ),
-            Level(
-                "ERROR",
-                _defaults.LOGURU_ERROR_NO,
-                _defaults.LOGURU_ERROR_COLOR,
-                _defaults.LOGURU_ERROR_ICON,
-            ),
-            Level(
-                "CRITICAL",
-                _defaults.LOGURU_CRITICAL_NO,
-                _defaults.LOGURU_CRITICAL_COLOR,
-                _defaults.LOGURU_CRITICAL_ICON,
-            ),
-        ]
-        self.levels = {level.name: level for level in levels}
-        self.levels_ansi_codes = {
-            **{name: Colorizer.ansify(level.color) for name, level in self.levels.items()},
-            None: "",
-        }
-
-        # Cache used internally to quickly access level attributes based on their name or severity.
-        # It can also contain integers as keys, it serves to avoid calling "isinstance()" repeatedly
-        # when "logger.log()" is used.
-        self.levels_lookup = {
-            name: (name, name, level.no, level.icon) for name, level in self.levels.items()
-        }
-
-        self.handlers_count = 0
-        self.handlers = {}
-
-        self.extra = {}
-        self.patcher = None
-
-        self.min_level = float("inf")
-        self.enabled = {}
-        self.activation_list = []
-        self.activation_none = True
-
-        self.thread_locals = threading.local()
-        self.lock = create_logger_lock()
-
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state["thread_locals"] = None
-        state["lock"] = None
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        self.thread_locals = threading.local()
-        self.lock = create_logger_lock()
-
-
-@functools.lru_cache(maxsize=256)
-def _split_filename(co_filename):
-    file_name = basename(co_filename)
-    return file_name, splitext(file_name)[0]
-
-
-class Logger:
+class Logger(DispatcherMixin):
     """An object to dispatch logging messages to configured handlers.
 
     The |Logger| is the core object of ``loguru``, every logging configuration and usage pass
@@ -2058,162 +1945,6 @@ class Logger:
                 end = matches[-2].end()
                 buffer = buffer[end:]
                 yield from matches[:-1]
-
-    @staticmethod
-    def _template_to_string(template):
-
-        def item_to_string(item):
-            if isinstance(item, templatelib.Interpolation):
-                if isinstance(item.value, templatelib.Template):
-                    return Logger._template_to_string(item.value)
-                return format(templatelib.convert(item.value, item.conversion), item.format_spec)
-            return item
-
-        return "".join(item_to_string(item) for item in template)
-
-    def _log(self, level, from_decorator, options, message, args, kwargs):
-        core = self._core
-
-        if not core.handlers:
-            return
-
-        try:
-            level_id, level_name, level_no, level_icon = core.levels_lookup[level]
-        except (KeyError, TypeError):
-            if isinstance(level, str):
-                raise ValueError("Level '%s' does not exist" % level) from None
-            if not isinstance(level, int):
-                raise TypeError(
-                    "Invalid level, it should be an integer or a string, not: '%s'"
-                    % type(level).__name__
-                ) from None
-            if level < 0:
-                raise ValueError(
-                    "Invalid level value, it should be a positive integer, not: %d" % level
-                ) from None
-            cache = (None, "Level %d" % level, level, " ")
-            level_id, level_name, level_no, level_icon = cache
-            core.levels_lookup[level] = cache
-
-        if level_no < core.min_level:
-            return
-
-        exception, depth, record, lazy, colors, raw, capture, patchers, extra = options
-
-        try:
-            frame = get_frame(depth + 2)
-        except ValueError:
-            f_globals = {}
-            f_lineno = 0
-            co_name = "<unknown>"
-            co_filename = "<unknown>"
-        else:
-            f_globals = frame.f_globals
-            f_lineno = frame.f_lineno or 0  # Can be None, see python/cpython#89726.
-            co_name = frame.f_code.co_name
-            co_filename = frame.f_code.co_filename
-
-        try:
-            name = f_globals["__name__"]
-        except KeyError:
-            name = None
-
-        try:
-            if not core.enabled[name]:
-                return
-        except KeyError:
-            enabled = core.enabled
-            if name is None:
-                status = core.activation_none
-                enabled[name] = status
-                if not status:
-                    return
-            else:
-                dotted_name = name + "."
-                for dotted_module_name, status in core.activation_list:
-                    if dotted_name[: len(dotted_module_name)] == dotted_module_name:
-                        if status:
-                            break
-                        enabled[name] = False
-                        return
-                enabled[name] = True
-
-        current_datetime = aware_now()
-
-        file_name, module_name = _split_filename(co_filename)
-        thread = current_thread()
-        process = current_process()
-        elapsed = current_datetime - start_time
-
-        if exception:
-            if isinstance(exception, BaseException):
-                type_, value, traceback = (type(exception), exception, exception.__traceback__)
-            elif isinstance(exception, tuple):
-                type_, value, traceback = exception
-            else:
-                type_, value, traceback = sys.exc_info()
-            exception = RecordException(type_, value, traceback)
-        else:
-            exception = None
-
-        if is_template(message):
-            message = self._template_to_string(message)
-
-        log_record = {
-            "elapsed": elapsed,
-            "exception": exception,
-            "extra": {**core.extra, **context.get(), **extra},
-            "file": RecordFile(file_name, co_filename),
-            "function": co_name,
-            "level": RecordLevel(level_name, level_no, level_icon),
-            "line": f_lineno,
-            "message": str(message),
-            "module": module_name,
-            "name": name,
-            "process": RecordProcess(process.ident, process.name),
-            "template": str(message),
-            "thread": RecordThread(thread.ident, thread.name),
-            "time": current_datetime,
-        }
-
-        if lazy:
-            args = [arg() for arg in args]
-            kwargs = {key: value() for key, value in kwargs.items()}
-
-        if capture and kwargs:
-            log_record["extra"].update(kwargs)
-
-        if record:
-            if "record" in kwargs:
-                raise TypeError(
-                    "The message can't be formatted: 'record' shall not be used as a keyword "
-                    "argument while logger has been configured with '.opt(record=True)'"
-                )
-            kwargs.update(record=log_record)
-
-        if colors:
-            if args or kwargs:
-                colored_message = Colorizer.prepare_message(message, args, kwargs)
-            else:
-                colored_message = Colorizer.prepare_simple_message(str(message))
-            log_record["message"] = colored_message.stripped
-        elif args or kwargs:
-            colored_message = None
-            try:
-                log_record["message"] = message.format(*args, **kwargs)
-            except (KeyError, IndexError, AttributeError, ValueError) as e:
-                raise_formatting_error(e)
-        else:
-            colored_message = None
-
-        if core.patcher:
-            core.patcher(log_record)
-
-        for patcher in patchers:
-            patcher(log_record)
-
-        for handler in core.handlers.values():
-            handler.emit(log_record, level_id, from_decorator, raw, colored_message)
 
     def trace(__self, __message, *args, **kwargs):  # noqa: N805
         r"""Log ``message.format(*args, **kwargs)`` with severity ``'TRACE'``."""
